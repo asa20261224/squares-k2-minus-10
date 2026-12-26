@@ -1,0 +1,120 @@
+# Checks the whole proof from the files of this repository:
+#   exact   the C checker in exact integer arithmetic, all start columns
+#   base    the Lean checker (compiled) and the tables of the certificate
+#   search  the searches of the Lean proof, spread over many machines
+#   main    the theorem: Lean's kernel puts the searches together; the axioms are printed
+name: check
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/check.yml", ".github/*.txt", "certificates/**", "lean/**", "!lean/README.md", "!lean/axioms.txt", "!lean/build.log", "exact/verify_exact.c"]
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+permissions: { contents: read }
+jobs:
+  files:
+    runs-on: ubuntu-latest
+    outputs:
+      exact: ${{ steps.lists.outputs.exact }}
+      search: ${{ steps.lists.outputs.search }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checksums
+        run: sha256sum -c --quiet SHA256SUMS
+      - id: lists
+        run: |
+          echo "exact=$(jq -R -s -c 'split("\n")|map(select(length>0))' < .github/exact.txt)" >> "$GITHUB_OUTPUT"
+          echo "search=$(jq -n -c "[range(1; $(wc -l < .github/search.txt)+1)]")" >> "$GITHUB_OUTPUT"
+  exact:
+    needs: files
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        columns: ${{ fromJSON(needs.files.outputs.exact) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: gcc -O3 -march=native -fopenmp -fsanitize=signed-integer-overflow,shift -fsanitize-undefined-trap-on-error exact/verify_exact.c -o verify_exact
+      - run: ./verify_exact certificates/cover_c10.txt ${{ matrix.columns }}
+  base:
+    needs: files
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lean
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Checker and tables
+        working-directory: lean
+        env: { MATHLIB_NO_CACHE_ON_UPDATE: "1" }
+        run: lake build SqCheck SqWall $(cat ../.github/base.txt)
+      - run: tar -C lean -czf base.tgz .lake/build
+      - uses: actions/upload-artifact@v4
+        with: { name: base, path: base.tgz, retention-days: 7 }
+  search:
+    needs: [files, base]
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(needs.files.outputs.search) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lean
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with: { name: base }
+      - run: tar -C lean -xzf base.tgz
+      - name: Searches
+        working-directory: lean
+        env: { MATHLIB_NO_CACHE_ON_UPDATE: "1" }
+        run: |
+          touch /tmp/start
+          lake build $(sed -n "${{ matrix.part }}p" ../.github/search.txt)
+          find .lake/build -newer /tmp/start -type f > /tmp/new.txt
+          tar -czf ../part.tgz -T /tmp/new.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: part.tgz
+          retention-days: 7
+  main:
+    needs: [files, search]
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lean
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts }
+      - name: Results of the searches
+        run: |
+          tar -C lean -xzf artifacts/base/base.tgz
+          for f in artifacts/part-*/part.tgz; do tar -C lean -xzf "$f"; done
+          du -sh lean/.lake/build
+      - name: Every search is there
+        working-directory: lean
+        env: { MATHLIB_NO_CACHE_ON_UPDATE: "1" }
+        run: lake build --no-build $(cat ../.github/search.txt)
+      - name: Mathlib (compiled files)
+        working-directory: lean
+        run: lake exe cache get
+      - name: The theorem
+        working-directory: lean
+        run: |
+          lake build SqCover
+          lake env lean Axioms.lean | tee axioms_run.txt
+          grep -v native_decide axioms_run.txt | head -20
+          if grep -q sorryAx axioms_run.txt; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with: { name: axioms, path: lean/axioms_run.txt, retention-days: 90 }
